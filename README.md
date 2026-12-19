@@ -1,3 +1,26 @@
+> ## Local fork — Redmi G 2021 / Ryzen 7 5800H (BIOS 909) adaptation
+>
+> This fork is a personal build for an OpenCore hackintosh (Ryzen 7 5800H + RTX 3060, BIOS 909).
+> It is **not** affiliated with upstream trulyspinach and is not intended for general use.
+>
+> **Changes vs upstream**
+>
+> `SMCAMDProcessor.kext`
+> - Register `PCPR`/`PSTR` **before** `TC0*` keys. VirtualSMC looks up plugin keys with a binary search that requires ascending ASCII order; upstream appended the power keys last, so reads returned `0x84` (NotFound) and macOS showed 0 W.
+> - Register `FNum`/`F0Ac`/`F1Ac` fan tachometers, sourced from the EC window (offset `0x9B`/`0x9D`, big-endian 16-bit RPM) read via the companion kext.
+>
+> `AMDRyzenCPUPowerManagement.kext`
+> - **Mobile Cezanne mode**: enabled only when `cpuFamily == 0x19` and the CPU name contains `5800H`; other CPUs keep upstream behavior. Allows P2 (~1.2 GHz) via `PSTATE_LIMIT_MOBILE=2`, faster step-down, and a fallback governor driven by retired-instruction rate (only when the kernel idle hook is absent).
+> - **Idle-core frequency reporting**: when APERF/MPERF stop advancing in a deep P/C state, report the current software P-state clock instead of the stale boost value.
+> - **EC memory window UserClient**: selector 21 reads 256 bytes of `0xFE00D400` (DSDT `ECF2` OperationRegion), selector 22 writes one byte, selector 20 returns governor diagnostics. These back the fan keys, the real 230 W adapter rating, and other EC readings.
+> - Class layout kept ABI-compatible with `SMCAMDProcessor` (new members appended after `superIO`).
+>
+> **Verified on this machine**: both kexts deployed in EFI; built binaries match deployed UUIDs byte-for-byte. An earlier experimental WMI mode-switch (`WMAA`) was **removed** — it caused a kernel panic and must not be reintroduced.
+>
+> **Build**: Xcode, Release, x86_64, `ENABLE_USER_SCRIPT_SANDBOXING=NO`. Requires `MacKernelSDK`, Lilu headers and VirtualSMC 1.3.8 SDK headers present locally.
+>
+> ---
+>
 SMCAMDProcessor
 ========
 [![Github release](https://img.shields.io/github/downloads/trulyspinach/SMCAMDProcessor/total.svg?color=pink)](https://github.com/trulyspinach/SMCAMDProcessor/releases)
