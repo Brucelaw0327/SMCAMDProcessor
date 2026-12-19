@@ -1,6 +1,5 @@
 #include "AMDRyzenCPUPowerManagement.hpp"
 #include <IOKit/IOMemoryDescriptor.h>
-#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <string.h>
 
 OSDefineMetaClassAndStructors(AMDRyzenCPUPowerManagement, IOService);
@@ -836,50 +835,6 @@ int AMDRyzenCPUPowerManagement::writeECByte(uint32_t offset, uint8_t value){
     desc->complete(kIODirectionIn);
     desc->release();
     return ret;
-}
-
-int AMDRyzenCPUPowerManagement::wmiCall(uint8_t op, uint8_t fn, uint8_t val, uint8_t *result) {
-    if (result) *result = 0xff;
-    // Find the MIFS WMI device: an IOACPIPlatformDevice whose _UID == "MIFS".
-    OSDictionary *match = IOService::serviceMatching("IOACPIPlatformDevice");
-    if (!match) return -1;
-    OSIterator *iter = IOService::getMatchingServices(match);
-    match->release();
-    if (!iter) return -2;
-    IOACPIPlatformDevice *wmid = nullptr;
-    OSObject *obj = nullptr;
-    while ((obj = iter->getNextObject())) {
-        IOService *svc = OSDynamicCast(IOService, obj);
-        if (!svc) continue;
-        OSString *uid = OSDynamicCast(OSString, svc->getProperty("_UID"));
-        if (uid && uid->isEqualTo("MIFS")) {
-            wmid = OSDynamicCast(IOACPIPlatformDevice, svc);
-            break;
-        }
-    }
-    iter->release();
-    if (!wmid) return -3;
-    
-    // Build 32-byte MIFS input matching struct bitland_mifs_input
-    uint8_t buf[32];
-    memset(buf, 0, sizeof(buf));
-    buf[1] = op;      // operation: 250=GET, 251=SET
-    buf[3] = fn;      // function: 8=SYSTEM_PER_MODE
-    buf[4] = val;     // payload[0] = mode
-    OSData *in = OSData::withBytes(buf, sizeof(buf));
-    if (!in) return -4;
-    
-    OSObject *params[3] = { in, in, in };
-    OSObject *out = nullptr;
-    IOReturn r = wmid->evaluateObject("WMAA", &out, params, 3);
-    in->release();
-    if (r != kIOReturnSuccess) return -5;
-    if (result && out) {
-        OSData *d = OSDynamicCast(OSData, out);
-        if (d && d->getLength() > 0) *result = ((const uint8_t*)d->getBytesNoCopy())[0];
-    }
-    if (out) out->release();
-    return 0;
 }
 
 uint32_t AMDRyzenCPUPowerManagement::getPMPStateLimit(){

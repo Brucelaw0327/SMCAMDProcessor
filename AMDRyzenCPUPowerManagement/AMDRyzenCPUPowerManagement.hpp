@@ -184,11 +184,6 @@ public:
     int readECWindow(uint8_t *out, uint32_t len);
     int writeECByte(uint32_t offset, uint8_t value);
     
-    // Local adaptation: call the MIFS WMI method (WMID.WMAA) to switch the EC
-    // performance mode, matching the Linux bitland-mifs-wmi driver.
-    // op: 250=GET, 251=SET; fn: 8=SYSTEM_PER_MODE; val: mode value (SET only).
-    // Returns 0 on success; result[0] holds the returned mode for GET.
-    int wmiCall(uint8_t op, uint8_t fn, uint8_t val, uint8_t *result);
     
     uint32_t getPMPStateLimit();
     void setPMPStateLimit(uint32_t);
