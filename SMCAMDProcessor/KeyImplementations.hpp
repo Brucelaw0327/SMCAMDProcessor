@@ -32,4 +32,14 @@ class TempCore    : public AMDSupportVsmcValue { using AMDSupportVsmcValue::AMDS
 class EnergyPackage: public AMDSupportVsmcValue
 { using AMDSupportVsmcValue::AMDSupportVsmcValue; protected: SMC_RESULT readAccess() override; };
 
+// Local adaptation: fan tachometer from EC window (DSDT EC field F1LO/F1HI/F2LO/F2HI
+// at offsets 0x9B..0x9E, big-endian 16-bit RPM). fan 0 -> 0x9B, fan 1 -> 0x9D.
+class TachometerKey : public AMDSupportVsmcValue {
+    size_t fan;
+public:
+    TachometerKey(AMDRyzenCPUPowerManagement *provider, size_t fan) : AMDSupportVsmcValue(provider, 0, 0), fan(fan) {}
+protected:
+    SMC_RESULT readAccess() override;
+};
+
 #endif /* KeyImplementations_hpp */

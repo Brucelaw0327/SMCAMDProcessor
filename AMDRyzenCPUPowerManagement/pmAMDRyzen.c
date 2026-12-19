@@ -29,6 +29,10 @@ uint64_t pmRyzen_p_sutsc;
 
 uint32_t pmRyzen_hpcpus = 0;
 uint32_t pmRyzen_pstatelimit;
+uint32_t pmRyzen_mobileMode = 0;
+uint64_t pmRyzen_idleHookCalls = 0;
+uint32_t pmRyzen_stepdown_time = PSTATE_STEPDOWN_TIME;
+uint32_t pmRyzen_stepdown_mp_gain = PSTATE_STEPDOWN_MP_GAIN;
 
 void(*pmRyzen_pmUnRegister)(pmDispatch_t*) = 0;
 void(*pmRyzen_cpu_NMI)(int) = 0;
@@ -139,7 +143,8 @@ void pmRyzen_doPState_reset(){
 
 void pmRyzen_PState_reset(){
     pmRyzen_hpcpus = 0;
-    if(pmRyzen_pstatelimit == 0) pmRyzen_pstatelimit = 1;
+    if(pmRyzen_pstatelimit == 0)
+        pmRyzen_pstatelimit = pmRyzen_mobileMode ? PSTATE_LIMIT_MOBILE : PSTATE_LIMIT;
     mp_rendezvous_no_intrs(&pmRyzen_doPState_reset, NULL);
 }
 
@@ -168,7 +173,10 @@ void pmRyzen_init(void *handle){
     pmRyzen_num_phys = 0;
     pmRyzen_num_logi = 0;
     pmRyzen_hpcpus = 0;
-    pmRyzen_pstatelimit = PSTATE_LIMIT;
+    pmRyzen_idleHookCalls = 0;
+    pmRyzen_stepdown_time = pmRyzen_mobileMode ? PSTATE_STEPDOWN_TIME_MOBILE : PSTATE_STEPDOWN_TIME;
+    pmRyzen_stepdown_mp_gain = pmRyzen_mobileMode ? PSTATE_STEPDOWN_MP_GAIN_MOBILE : PSTATE_STEPDOWN_MP_GAIN;
+    pmRyzen_pstatelimit = pmRyzen_mobileMode ? PSTATE_LIMIT_MOBILE : PSTATE_LIMIT;
     
     while(pkg){
         pkgCount++;
@@ -245,6 +253,7 @@ uint32_t pmRyzen_last_woken_cpu=0;
 //uint32_t pmRyzen_last_idle_cpu=0;
 uint64_t pmRyzen_machine_idle(uint64_t maxDur){
 
+    pmRyzen_idleHookCalls++;
     __asm__ volatile("cli;");
     
     uint32_t cn = cpu_number();
@@ -317,7 +326,7 @@ uint64_t pmRyzen_machine_idle(uint64_t maxDur){
             self->ll_count = 0;
         } else if(rt < pmRyzen_p_sdtsc){
             self->ll_count++;
-            if(self->ll_count > PSTATE_STEPDOWN_TIME + pmRyzen_hpcpus * PSTATE_STEPDOWN_MP_GAIN){
+            if(self->ll_count > pmRyzen_stepdown_time + pmRyzen_hpcpus * pmRyzen_stepdown_mp_gain){
                 self->ll_count = 0;
                 set_PState(self, self->PState+1);
             }

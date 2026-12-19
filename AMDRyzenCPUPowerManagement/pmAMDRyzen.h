@@ -33,6 +33,14 @@
 #define PSTATE_STEPDOWN_TIME 16
 #define PSTATE_STEPDOWN_MP_GAIN 5
 
+/* Local adaptation for mobile Cezanne (Ryzen 7 5800H):
+ * firmware has a usable deep P2 state (about 1.2 GHz). Allow the governor
+ * to request it and shorten the step-down window; only enabled for mobile
+ * mode (pmRyzen_mobileMode), other CPUs keep the upstream constants. */
+#define PSTATE_LIMIT_MOBILE 2
+#define PSTATE_STEPDOWN_TIME_MOBILE 4
+#define PSTATE_STEPDOWN_MP_GAIN_MOBILE 0
+
 
 extern int cpu_number(void);
 extern void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
@@ -49,6 +57,10 @@ extern uint64_t pmRyzen_exit_idle_false_c;
 extern uint32_t pmRyzen_hpcpus;
 
 extern uint32_t pmRyzen_pstatelimit;
+extern uint32_t pmRyzen_mobileMode;
+extern uint64_t pmRyzen_idleHookCalls;
+extern uint32_t pmRyzen_stepdown_time;
+extern uint32_t pmRyzen_stepdown_mp_gain;
 
 
 extern void pmRyzen_wrmsr_safe(void *, uint32_t, uint64_t);

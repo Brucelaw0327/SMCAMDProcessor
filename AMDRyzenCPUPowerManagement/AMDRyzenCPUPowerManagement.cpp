@@ -1,4 +1,6 @@
 #include "AMDRyzenCPUPowerManagement.hpp"
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <string.h>
 
 OSDefineMetaClassAndStructors(AMDRyzenCPUPowerManagement, IOService);
@@ -182,16 +184,14 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
             uint8_t physical = pmRyzen_cpu_phys_num(cpu_num);
 
 
-            provider->calculateEffectiveFrequency(physical);
+            provider->calculateEffectiveFrequency(physical, cpu_num);
 
         }, provider);
         
         //Read stats from package.
         provider->updatePackageTemp();
         provider->updatePackageEnergy();
-        
 
-        
         uint32_t now = uint32_t(getCurrentTimeNs() / 1000000); //ms
         uint32_t newInt = max(now - provider->timeOfLastMissedRequest,
                               provider->estimatedRequestTimeInterval);
@@ -199,7 +199,58 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
         provider->actualUpdateTimeInterval = now - provider->timeOfLastUpdate;
         provider->timeOfLastUpdate = now;
         provider->updateTimeInterval = min(1200, max(50, newInt));
-        
+
+        // Local adaptation for mobile Cezanne (5800H): when the kernel idle
+        // path never calls our machine-idle hook (pmRyzen_idleHookCalls == 0),
+        // the normal load governor never runs and every core stays pinned at
+        // P0. Drive the package P-state from retired-instruction rates instead.
+        // If the idle hook is alive, leave governing to the original code.
+        if (pmRyzen_mobileMode && pmRyzen_idleHookCalls == 0) {
+            provider->updateTimeInterval = min(provider->updateTimeInterval, provider->kGovTickCapMs);
+            float dt = (float)provider->actualUpdateTimeInterval * 0.001f;
+            if (dt > 0.001f && dt < 5.0f) {
+                bool anyBusy = false, allQuiet = true;
+                uint64_t totalDelta = 0;
+                uint32_t logical = min(provider->totalNumberOfLogicalCores, (uint32_t)CPUInfo::MaxCpus);
+                for (uint32_t cn = 0; cn < logical; cn++) {
+                    uint64_t delta = provider->instructionDelta_perCore[cn];
+                    totalDelta += delta;
+                    float rate = (float)((double)delta / (double)dt);
+                    if (rate > provider->kGovBusyRate) anyBusy = true;
+                    if (rate > provider->kGovQuietRate) allQuiet = false;
+                }
+                // A different counter that never advances would look like an
+                // eternally idle machine. Refuse to govern in that case and
+                // keep the previous P-state (safety: do not pin to P2).
+                if (totalDelta == 0) {
+                    provider->govZeroTicks++;
+                } else {
+                    provider->govZeroTicks = 0;
+                    uint32_t limit = provider->getPMPStateLimit();
+                    if (limit > 0) {
+                        uint8_t want = provider->PStateCtl;
+                        if (anyBusy) {
+                            want = 0;
+                            provider->govLowTicks = 0;
+                        } else if (allQuiet) {
+                            if (++provider->govLowTicks > provider->kGovQuietTicks)
+                                want = (uint8_t)min(2u, limit);
+                        } else {
+                            provider->govLowTicks = 0;
+                            want = 1;
+                        }
+                        want = (uint8_t)min((uint32_t)want, limit);
+                        if (want != provider->PStateCtl) {
+                            provider->PStateCtl = want;
+                            provider->applyPowerControl();
+                        }
+                    }
+                }
+            }
+        } else {
+            provider->govZeroTicks = 0;
+        }
+
         provider->timerEvent_main->setTimeoutMS(provider->updateTimeInterval);
 
 //        IOLog("fpp %d %d %.4f.\n", HF_TEMP_SAMPLE_FREQ, HF_TEMP_SAMPLE_PERIOD, (float)HF_TEMP_SAMPLE_REP);
@@ -368,6 +419,9 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
 
     xnuTSCFreq = *((uint64_t*)pmRyzen_symtable._tscFreq);
 
+    pmRyzen_mobileMode = (cpuFamily == 0x19 && strstr((char*)nameString, "5800H")) ? 1u : 0u;
+    IOLog("AMDCPUSupport::start mobileCezanne mode: %u\n", pmRyzen_mobileMode);
+
     pmRyzen_init(this);
 
     totalNumberOfLogicalCores = pmRyzen_num_logi;
@@ -500,7 +554,7 @@ void AMDRyzenCPUPowerManagement::updateClockSpeed(uint8_t physical){
     //    IOLog("AMDCPUSupport::updateClockSpeed: %u\n", curHwPstate);
 }
 
-void AMDRyzenCPUPowerManagement::calculateEffectiveFrequency(uint8_t physical){
+void AMDRyzenCPUPowerManagement::calculateEffectiveFrequency(uint8_t physical, uint8_t logical){
     
     uint32_t APERF_lo, APERF_hi;
     uint32_t MPERF_lo, MPERF_hi;
@@ -535,7 +589,14 @@ void AMDRyzenCPUPowerManagement::calculateEffectiveFrequency(uint8_t physical){
     //If an overflow of either the MPERF or APERF register occurs between read of last MPERF and
     //read of last APERF, the effective frequency calculated in is invalid.
     if(APERF <= lastAPERF || MPERF <= lastMPERF) {
-//        IOLog("AMDCPUSupport::calculateEffectiveFrequency: frequency is invalid!!!");
+        // Idle cores in a deep P-state/C-state stop advancing APERF/MPERF.
+        // Report the current software P-state clock instead of keeping the
+        // last (boost) value forever.
+        uint8_t state = pmRyzen_get_processor(logical)->PState;
+        if(state < 8) {
+            float f = PStateDefClock_perCore[state];
+            if(f == f && f > 100.0f && f < 6000.0f) effFreq_perCore[physical] = f;
+        }
         return;
     }
     
@@ -735,6 +796,92 @@ bool AMDRyzenCPUPowerManagement::initSuperIO(uint16_t *chipIntel){
     return superIO != nullptr;
 }
 
+int AMDRyzenCPUPowerManagement::readECWindow(uint8_t *out, uint32_t len){
+    if(!out || len == 0 || len > 0x100) return -1;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)0xFE00D400ULL, (IOByteCount)0x100, kIODirectionOut);
+    if(!desc) return -2;
+    IOReturn r = desc->prepare(kIODirectionOut);
+    if(r != kIOReturnSuccess){ desc->release(); return -3; }
+    int ret = 0;
+    IOMemoryMap *map = desc->map();
+    if(map){
+        uint8_t *base = (uint8_t*)map->getVirtualAddress();
+        if(base){
+            for(uint32_t i = 0; i < len; i++) out[i] = base[i];
+        } else ret = -4;
+        map->release();
+    } else ret = -5;
+    desc->complete(kIODirectionOut);
+    desc->release();
+    return ret;
+}
+
+int AMDRyzenCPUPowerManagement::writeECByte(uint32_t offset, uint8_t value){
+    if(offset > 0xFF) return -1;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)0xFE00D400ULL, (IOByteCount)0x100, kIODirectionIn);
+    if(!desc) return -2;
+    IOReturn r = desc->prepare(kIODirectionIn);
+    if(r != kIOReturnSuccess){ desc->release(); return -3; }
+    int ret = 0;
+    IOMemoryMap *map = desc->map();
+    if(map){
+        volatile uint8_t *base = (volatile uint8_t*)map->getVirtualAddress();
+        if(base){
+            base[offset] = value;
+        } else ret = -4;
+        map->release();
+    } else ret = -5;
+    desc->complete(kIODirectionIn);
+    desc->release();
+    return ret;
+}
+
+int AMDRyzenCPUPowerManagement::wmiCall(uint8_t op, uint8_t fn, uint8_t val, uint8_t *result) {
+    if (result) *result = 0xff;
+    // Find the MIFS WMI device: an IOACPIPlatformDevice whose _UID == "MIFS".
+    OSDictionary *match = IOService::serviceMatching("IOACPIPlatformDevice");
+    if (!match) return -1;
+    OSIterator *iter = IOService::getMatchingServices(match);
+    match->release();
+    if (!iter) return -2;
+    IOACPIPlatformDevice *wmid = nullptr;
+    OSObject *obj = nullptr;
+    while ((obj = iter->getNextObject())) {
+        IOService *svc = OSDynamicCast(IOService, obj);
+        if (!svc) continue;
+        OSString *uid = OSDynamicCast(OSString, svc->getProperty("_UID"));
+        if (uid && uid->isEqualTo("MIFS")) {
+            wmid = OSDynamicCast(IOACPIPlatformDevice, svc);
+            break;
+        }
+    }
+    iter->release();
+    if (!wmid) return -3;
+    
+    // Build 32-byte MIFS input matching struct bitland_mifs_input
+    uint8_t buf[32];
+    memset(buf, 0, sizeof(buf));
+    buf[1] = op;      // operation: 250=GET, 251=SET
+    buf[3] = fn;      // function: 8=SYSTEM_PER_MODE
+    buf[4] = val;     // payload[0] = mode
+    OSData *in = OSData::withBytes(buf, sizeof(buf));
+    if (!in) return -4;
+    
+    OSObject *params[3] = { in, in, in };
+    OSObject *out = nullptr;
+    IOReturn r = wmid->evaluateObject("WMAA", &out, params, 3);
+    in->release();
+    if (r != kIOReturnSuccess) return -5;
+    if (result && out) {
+        OSData *d = OSDynamicCast(OSData, out);
+        if (d && d->getLength() > 0) *result = ((const uint8_t*)d->getBytesNoCopy())[0];
+    }
+    if (out) out->release();
+    return 0;
+}
+
 uint32_t AMDRyzenCPUPowerManagement::getPMPStateLimit(){
     return pmRyzen_pstatelimit;
 }
@@ -748,6 +895,28 @@ void AMDRyzenCPUPowerManagement::setPMPStateLimit(uint32_t state){
 
 uint32_t AMDRyzenCPUPowerManagement::getHPcpus(){
     return pmRyzen_hpcpus;
+}
+
+void AMDRyzenCPUPowerManagement::fillGovDiag(uint64_t *o){
+    if(!o) return;
+    uint32_t logical = min(totalNumberOfLogicalCores, (uint32_t)CPUInfo::MaxCpus);
+    uint64_t sum = 0;
+    for(uint32_t i = 0; i < logical; i++) sum += instructionDelta_perCore[i];
+    uint32_t p0 = 0, p1 = 0, p2 = 0, other = 0;
+    for(uint32_t i = 0; i < logical; i++){
+        uint8_t st = pmRyzen_get_processor(i)->PState;
+        if(st == 0) p0++; else if(st == 1) p1++; else if(st == 2) p2++; else other++;
+    }
+    o[0] = PStateCtl;
+    o[1] = pmRyzen_idleHookCalls;
+    o[2] = pmRyzen_mobileMode;
+    o[3] = actualUpdateTimeInterval;
+    o[4] = govLowTicks;
+    o[5] = govZeroTicks;
+    o[6] = updateTimeInterval;
+    o[7] = sum;
+    o[8] = p0; o[9] = p1; o[10] = p2;
+    o[11] = pmRyzen_pstatelimit;
 }
 
 EXPORT extern "C" kern_return_t amdryzencpupm_kern_start(kmod_info_t *, void *) {

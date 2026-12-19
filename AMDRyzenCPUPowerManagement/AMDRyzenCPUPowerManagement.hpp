@@ -116,6 +116,13 @@ public:
     static constexpr uint32_t kMSR_PSTATE_STAT = 0xC0010063;
     static constexpr uint32_t kMSR_PSTATE_CTL = 0xC0010062;
     static constexpr uint32_t kMSR_RAPL_PWR_UNIT = 0xC0010299;
+
+    // Fallback package governor for mobile Cezanne when the idle hook never runs.
+    // Thresholds are retired instructions per second per logical core.
+    static constexpr float kGovBusyRate = 3e8f;
+    static constexpr float kGovQuietRate = 1e8f;
+    static constexpr uint32_t kGovQuietTicks = 16;   // at ~250 ms tick: ~4 s of quiet
+    static constexpr uint32_t kGovTickCapMs = 250;
     static constexpr uint32_t kMSR_MPERF = 0x000000E7;
     static constexpr uint32_t kMSR_APERF = 0x000000E8;
     static constexpr uint32_t kMSR_PERF_CTL_0 = 0xC0010000;
@@ -147,7 +154,7 @@ public:
     
     
     void updateClockSpeed(uint8_t physical);
-    void calculateEffectiveFrequency(uint8_t physical);
+    void calculateEffectiveFrequency(uint8_t physical, uint8_t logical);
     void updateInstructionDelta(uint8_t physical);
     void applyPowerControl();
     
@@ -171,6 +178,17 @@ public:
     void writePstate(const uint64_t *buf);
     
     bool initSuperIO(uint16_t* chipIntel);
+    
+    // Local diagnostic: read the ACPI EC memory window (DSDT OperationRegion
+    // ECF2: SystemMemory 0xFE00D400, 0xFF bytes) for probing EC registers.
+    int readECWindow(uint8_t *out, uint32_t len);
+    int writeECByte(uint32_t offset, uint8_t value);
+    
+    // Local adaptation: call the MIFS WMI method (WMID.WMAA) to switch the EC
+    // performance mode, matching the Linux bitland-mifs-wmi driver.
+    // op: 250=GET, 251=SET; fn: 8=SYSTEM_PER_MODE; val: mode value (SET only).
+    // Returns 0 on success; result[0] holds the returned mode for GET.
+    int wmiCall(uint8_t op, uint8_t fn, uint8_t val, uint8_t *result);
     
     uint32_t getPMPStateLimit();
     void setPMPStateLimit(uint32_t);
@@ -236,6 +254,13 @@ public:
     
     
     ISSuperIOSMCFamily *superIO{nullptr};
+
+    // Appended after the original fields to keep the class layout used by
+    // SMCAMDProcessor (uniPackageEnergy, etc.) binary-compatible.
+    uint32_t govLowTicks = 0;
+    uint32_t govZeroTicks = 0;
+
+    void fillGovDiag(uint64_t *out);
     
 private:
     IOWorkLoop *workLoop;

@@ -422,6 +422,55 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             break;
         }
         
+        //Governor diagnostics (local adaptation for 5800H)
+        case 20: {
+            arguments->scalarOutputCount = 0;
+            arguments->structureOutputSize = 12 * sizeof(uint64_t);
+            if (arguments->structureOutput)
+                fProvider->fillGovDiag((uint64_t *)arguments->structureOutput);
+            break;
+        }
+
+        //MIFS WMI call: scalarInput[0]=op(250 GET/251 SET), [1]=fn(8), [2]=val;
+        //scalarOutput[0]=rc, [1]=result byte
+        case 23: {
+            arguments->scalarOutputCount = 2;
+            arguments->scalarOutput[0] = 0;
+            arguments->scalarOutput[1] = 0xff;
+            if (arguments->scalarInputCount < 2) return kIOReturnBadArgument;
+            uint8_t val = arguments->scalarInputCount > 2 ? (uint8_t)arguments->scalarInput[2] : 0;
+            uint8_t res = 0xff;
+            int rc = fProvider->wmiCall((uint8_t)arguments->scalarInput[0],
+                                        (uint8_t)arguments->scalarInput[1], val, &res);
+            arguments->scalarOutput[0] = (uint64_t)(int64_t)rc;
+            arguments->scalarOutput[1] = res;
+            break;
+        }
+        
+        //EC window write one byte: scalarInput[0]=offset, [1]=value; rc in scalarOutput[0]
+        case 22: {
+            arguments->scalarOutputCount = 1;
+            arguments->scalarOutput[0] = 0;
+            if(arguments->scalarInputCount < 2) return kIOReturnBadArgument;
+            int rc = fProvider->writeECByte((uint32_t)arguments->scalarInput[0], (uint8_t)arguments->scalarInput[1]);
+            arguments->scalarOutput[0] = (uint64_t)(int64_t)rc;
+            if(rc != 0) return kIOReturnError;
+            break;
+        }
+        
+        //EC memory window dump (0xFE00D400, 0xFF bytes) - diagnostic only
+        case 21: {
+            arguments->scalarOutputCount = 1;
+            arguments->scalarOutput[0] = 0;
+            arguments->structureOutputSize = 0x100;
+            if(!arguments->structureOutput) return kIOReturnBadArgument;
+            int rc = fProvider->readECWindow((uint8_t*)arguments->structureOutput, 0xFF);
+            arguments->scalarOutput[0] = (uint64_t)(int64_t)rc;
+            if(rc != 0) return kIOReturnError;
+            arguments->structureOutputSize = 0xFF;
+            break;
+        }
+        
         //Try load SMC driver
         case 90: {
             

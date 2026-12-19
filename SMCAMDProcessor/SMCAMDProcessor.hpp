@@ -43,6 +43,9 @@ class SMCAMDProcessor : public IOService {
     /**
      *  Supported SMC keys
      */
+    // Local adaptation: EC fans (FSM: F01/F02 tachometers at EC 0x9B..0x9E)
+    static constexpr SMC_KEY KeyFNum = SMC_MAKE_IDENTIFIER('F','N','u','m');
+    static constexpr SMC_KEY KeyF0Ac(size_t i) { return SMC_MAKE_IDENTIFIER('F', KeyIndexes[i], 'A', 'c'); }
     static constexpr SMC_KEY KeyPC0C = SMC_MAKE_IDENTIFIER('P','C','0','C');
     static constexpr SMC_KEY KeyPC0G = SMC_MAKE_IDENTIFIER('P','C','0','G');
     static constexpr SMC_KEY KeyPC0R = SMC_MAKE_IDENTIFIER('P','C','0','R');
